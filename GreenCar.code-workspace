@@ -1,0 +1,7 @@
+{
+  "folders": [
+    { "name": "GreenCar dash (main: dash, dash_sim)", "path": "." },
+    { "name": "GreenCar dash_v3 test (bounce buffers)", "path": "dash_v3" }
+  ],
+  "settings": {}
+}
