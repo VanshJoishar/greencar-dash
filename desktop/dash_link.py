@@ -1,6 +1,8 @@
-"""USB serial link to the GreenCar dash (protocol: src/settings/config_link.h)."""
+"""Link to the GreenCar dash over USB serial or the dash's Wi-Fi (protocol: src/settings/config_link.h)."""
 from __future__ import annotations
 
+import hashlib
+import socket
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -10,11 +12,27 @@ import serial.tools.list_ports
 
 ESPRESSIF_VID = 0x303A
 
+# Wi-Fi settings link (src/config.h: WIFI_SSID, WIFI_PASSWORD, WIFI_TCP_PORT).
+WIFI_PORT = "wifi"            # pseudo port name used in the port list
+WIFI_SSID = "GreenCar-Dash"
+WIFI_PASSWORD = "GreenCar-Dash"
+WIFI_HOST = "192.168.4.1"
+WIFI_TCP_PORT = 3333
+WIFI_HELP = (
+    "Could not reach the dash over Wi-Fi.\n\n"
+    "1. On the dash (engine off): tap the button 3 times quickly, then hold it, to open the "
+    "driver menu. Pick WI-FI, then TURN ON.\n"
+    f"2. On this laptop, join the Wi-Fi network {WIFI_SSID} (password {WIFI_PASSWORD}).\n"
+    "3. Press Connect again.")
+
+APP_SLOT_BYTES = 0x640000     # partitions: each firmware slot is 6.25 MB
+ESP32S3_CHIP_ID = 9
+
 
 @dataclass
 class Item:
     key: str
-    type: str          # I int, F float, O float or "off", B bool, S text
+    type: str          # I int, F float, O float or "off", B bool, S text, C choice
     lo: float
     hi: float
     value: str
@@ -63,23 +81,86 @@ def find_ports() -> list[tuple[str, str, bool]]:
     return out
 
 
+class TcpPort:
+    """Duck-types the parts of serial.Serial that DashLink uses, over the dash's Wi-Fi."""
+
+    def __init__(self, host: str, port: int, timeout: float = 4.0):
+        self.sock = socket.create_connection((host, port), timeout=timeout)
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.sock.settimeout(0.05)
+        self.buf = b""
+        self.is_open = True
+
+    def readline(self) -> bytes:
+        while b"\n" not in self.buf:
+            try:
+                chunk = self.sock.recv(4096)
+            except socket.timeout:
+                return b""                    # nothing complete yet, like a serial timeout
+            if not chunk:
+                self.close()
+                raise OSError("the dash closed the connection")
+            self.buf += chunk
+        line, _, self.buf = self.buf.partition(b"\n")
+        return line + b"\n"
+
+    def write(self, data: bytes) -> int:
+        self.sock.settimeout(15)
+        try:
+            self.sock.sendall(data)
+        finally:
+            self.sock.settimeout(0.05)
+        return len(data)
+
+    def close(self):
+        self.is_open = False
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def check_firmware(data: bytes) -> None:
+    """Raise DashError unless data is a GreenCar firmware update (firmware.bin, not the full image)."""
+    if len(data) < 0x1000 or data[0] != 0xE9:
+        raise DashError("This is not an ESP32 firmware file.")
+    if len(data) > 0x10000 and data[0x8000:0x8002] == b"\xaa\x50":
+        raise DashError("This is the full image for a new board (flashed at 0x0 over USB).\n\n"
+                        "Pick the update file instead: dash-...-update-0x10000.bin from the release, "
+                        "or .pio/build/dash_v3/firmware.bin.")
+    if int.from_bytes(data[12:14], "little") != ESP32S3_CHIP_ID:
+        raise DashError("This firmware is not for an ESP32-S3.")
+    if b"GreenCarDash" not in data:
+        raise DashError("This is not GreenCar dash firmware.")
+    if len(data) > APP_SLOT_BYTES:
+        raise DashError("This firmware is too big for the dash.")
+
+
 class DashLink:
     def __init__(self, log=None):
-        self.ser: serial.Serial | None = None
+        self.ser: serial.Serial | TcpPort | None = None
+        self.over_wifi = False
         self.log = log or (lambda line: None)   # receives every non-protocol line
 
     # ---- connection ----
     def open(self, port: str, wait_s: float = 8.0, pump=None) -> Hello:
-        ser = serial.Serial()
-        ser.port = port
-        ser.baudrate = 115200
-        ser.timeout = 0.05
-        ser.write_timeout = 1.0
-        # Keep DTR/RTS low: on the ESP32-S3 USB port, toggling them resets the chip.
-        ser.dtr = False
-        ser.rts = False
-        ser.open()
-        self.ser = ser
+        self.over_wifi = port == WIFI_PORT
+        if self.over_wifi:
+            try:
+                self.ser = TcpPort(WIFI_HOST, WIFI_TCP_PORT)
+            except OSError as e:
+                raise DashError(WIFI_HELP) from e
+        else:
+            ser = serial.Serial()
+            ser.port = port
+            ser.baudrate = 115200
+            ser.timeout = 0.05
+            ser.write_timeout = 1.0
+            # Keep DTR/RTS low: on the ESP32-S3 USB port, toggling them resets the chip.
+            ser.dtr = False
+            ser.rts = False
+            ser.open()
+            self.ser = ser
         # The dash may be booting (logo is 3 s) - keep asking for a while.
         deadline = time.time() + wait_s
         while time.time() < deadline:
@@ -88,6 +169,8 @@ class DashLink:
             try:
                 line = self._command("$HELLO", lambda l: l.startswith("$HELLO "), timeout=0.6)
             except DashError:
+                if not self.ser:
+                    raise
                 continue
             body = line[len("$HELLO "):].split("|")
             if not body or body[0] != "GreenCarDash":
@@ -103,7 +186,7 @@ class DashLink:
             return h
         self.close()
         raise DashError("No answer from the dash. Is it running the new firmware?\n"
-                        "(Flash it once from VS Code: pio run -e dash -t upload)")
+                        "(Flash it once from VS Code: cd dash_v3, pio run -e dash_v3 -t upload)")
 
     def close(self):
         if self.ser:
@@ -130,7 +213,7 @@ class DashLink:
             raise DashError("Not connected.")
         try:
             raw = self.ser.readline()
-        except serial.SerialException as e:
+        except (serial.SerialException, OSError) as e:
             self.close()
             raise DashError(f"Connection lost: {e}") from e
         if not raw:
@@ -145,7 +228,7 @@ class DashLink:
             raise DashError("Not connected.")
         try:
             self.ser.write((text + "\n").encode("utf-8"))
-        except serial.SerialException as e:
+        except (serial.SerialException, OSError) as e:
             self.close()
             raise DashError(f"Connection lost: {e}") from e
 
@@ -208,3 +291,36 @@ class DashLink:
                               lambda l: l == "$OK TIME" or l.startswith("$ERR clock") or l.startswith("$ERR time"))
         if reply.startswith("$ERR"):
             raise DashError(reply[5:])
+
+    def update_firmware(self, path: str, progress=None) -> None:
+        """Send firmware.bin over Wi-Fi. The dash checks it, installs it and restarts;
+        settings are kept. Closes the link afterwards. Raises DashError on failure."""
+        if not self.over_wifi:
+            raise DashError("Firmware updates work over Wi-Fi only. Connect with the Wi-Fi option.")
+        with open(path, "rb") as f:
+            data = f.read()
+        check_firmware(data)
+        reply = self._command(f"$OTA {len(data)} {hashlib.md5(data).hexdigest()}",
+                              lambda l: l.startswith("$OK OTA") or l.startswith("$ERR"), timeout=10.0)
+        if reply != "$OK OTA READY":
+            raise DashError("The dash refused the update: " + reply.split(" ", 2)[-1])
+        chunk = 8192
+        for i in range(0, len(data), chunk):
+            try:
+                self.ser.write(data[i:i + chunk])
+            except OSError as e:
+                self.close()
+                raise DashError(f"Connection lost during the update: {e}\n\n"
+                                "The dash keeps its old firmware. Try again.") from e
+            if progress:
+                progress(min(i + chunk, len(data)), len(data))
+        end = time.time() + 60
+        while time.time() < end:
+            line = self._readline()
+            if line == "$OK OTA DONE":
+                self.close()
+                return
+            if line and line.startswith("$ERR"):
+                raise DashError("The update failed: " + line.split(" ", 2)[-1] +
+                                "\n\nThe dash keeps its old firmware.")
+        raise DashError("The dash did not confirm the update.")

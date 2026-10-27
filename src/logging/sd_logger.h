@@ -18,7 +18,8 @@ enum class SdState : uint8_t { OFF, NO_CARD, READY, LOGGING, ERROR, NOT_RECORDIN
 
 void sd_logger_begin();     // call from setup() after display/IO expander init
 SdState sd_logger_state();
-// Set once the driver is chosen. record=false (Test, "don't record") disables logging.
+// Called when the driver is chosen (at boot, or again from the driver menu mid-session,
+// which closes the current files and starts new ones). record=false disables logging.
 void sd_logger_set_session(const char *driver, bool record);
 // Called by the CAN task for every received frame (never blocks).
 void sd_logger_push_frame(uint32_t id, uint8_t dlc, const uint8_t *data, uint32_t ms);

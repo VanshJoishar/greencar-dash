@@ -13,7 +13,7 @@
 #include <string.h>
 
 #ifndef FW_VERSION
-#define FW_VERSION "2.2"
+#define FW_VERSION "2.3"
 #endif
 
 namespace {
@@ -209,17 +209,17 @@ const char *parseValue(const Item &it, const char *v, Settings &s) {
   return "bad type";
 }
 
-void list(const Settings &s) {
+void list(const Settings &s, Print &out) {
   char val[32];
   for (int i = 0; i < itemCount; i++) {
     const Item &it = items[i];
     formatValue(it, s, val, sizeof(val));
     // Range in display units (hysteresis is a difference, so its 0 stays 0).
     const float lo = shown(it.kind, it.lo), hi = shown(it.kind, it.hi);
-    Serial.printf("$ITEM %s|%c|%g|%g|%s|%s|%s|%s|%s\n", it.key, (char)it.type, (double)lo, (double)hi, val,
+    out.printf("$ITEM %s|%c|%g|%g|%s|%s|%s|%s|%s\n", it.key, (char)it.type, (double)lo, (double)hi, val,
                   it.group, it.label, units::appLabel(it.kind, appUs(), it.unit), it.help);
   }
-  Serial.printf("$END %d\n", itemCount);
+  out.printf("$END %d\n", itemCount);
 }
 
 bool engineRunning() {
@@ -229,45 +229,45 @@ bool engineRunning() {
   return ecu_linked(d, now) && ecu_channel_valid(d, Channel::RPM, now) && d.rpm >= SECRET_MAX_RPM;
 }
 
-void handle(char *line) {
+void handle(char *line, Print &out) {
   char *arg = strchr(line, ' ');
   if (arg) *arg++ = 0;
   else arg = line + strlen(line);
 
   if (!strcmp(line, "$HELLO")) {
-    Serial.printf("$HELLO GreenCarDash|%s|%s %s|sim=%d\n", FW_VERSION, __DATE__, __TIME__, USE_SIM_DATA);
+    out.printf("$HELLO GreenCarDash|%s|%s %s|sim=%d\n", FW_VERSION, __DATE__, __TIME__, USE_SIM_DATA);
   } else if (!strcmp(line, "$STATUS")) {
     EcuData d;
     ecu_snapshot(d);
     const uint32_t now = millis();
     const bool linked = ecu_linked(d, now);
-    Serial.printf("$STATUS linked=%d rpm=%d running=%d driver=%s\n", linked ? 1 : 0,
+    out.printf("$STATUS linked=%d rpm=%d running=%d driver=%s\n", linked ? 1 : 0,
                   linked ? (int)d.rpm : 0, engineRunning() ? 1 : 0,
                   driver_select_active() ? "(choosing)" : driver_name());
   } else if (!strcmp(line, "$LIST")) {
-    list(cfg());
+    list(cfg(), out);
   } else if (!strcmp(line, "$LISTDEFAULTS")) {
     Settings d;
     settings_defaults(d);
-    list(d);
+    list(d, out);
   } else if (!strcmp(line, "$BEGIN")) {
     edit = cfg();
     editing = true;
-    Serial.println("$OK BEGIN");
+    out.println("$OK BEGIN");
   } else if (!strcmp(line, "$SET")) {
     char *val = strchr(arg, ' ');
     if (val) *val++ = 0;
     else val = arg + strlen(arg);
     const Item *it = find(arg);
     const char *err = !editing ? "send $BEGIN first" : !it ? "unknown setting" : parseValue(*it, val, edit);
-    if (err) Serial.printf("$ERR SET %s: %s\n", arg, err);
-    else Serial.printf("$OK %s\n", arg);
+    if (err) out.printf("$ERR SET %s: %s\n", arg, err);
+    else out.printf("$OK %s\n", arg);
   } else if (!strcmp(line, "$SAVE")) {
     const char *err = !editing ? "send $BEGIN first"
                       : engineRunning() ? "engine is running - stop it to change settings"
                                         : settings_commit(edit);
-    if (err) Serial.printf("$ERR SAVE %s\n", err);
-    else { editing = false; Serial.println("$OK SAVED"); Serial.println("[CFG] Settings saved from laptop"); }
+    if (err) out.printf("$ERR SAVE %s\n", err);
+    else { editing = false; out.println("$OK SAVED"); Serial.println("[CFG] Settings saved from laptop"); }
   } else if (!strcmp(line, "$TIME") || !strcmp(line, "T")) {
     int Y, M, D, h, m, s;
     if (sscanf(arg, "%d-%d-%d %d:%d:%d", &Y, &M, &D, &h, &m, &s) == 6) {
@@ -275,20 +275,24 @@ void handle(char *line) {
       t.tm_year = Y - 1900; t.tm_mon = M - 1; t.tm_mday = D;
       t.tm_hour = h; t.tm_min = m; t.tm_sec = s;
       const bool ok = rtc_set(t);
-      Serial.println(ok ? "$OK TIME" : "$ERR clock not responding");
+      out.println(ok ? "$OK TIME" : "$ERR clock not responding");
       Serial.println(ok ? "[RTC] Time set" : "[RTC] Failed to set time");
     } else {
-      Serial.println("$ERR time format: YYYY-MM-DD HH:MM:SS");
+      out.println("$ERR time format: YYYY-MM-DD HH:MM:SS");
     }
   } else if (line[0] == '$') {
-    Serial.printf("$ERR unknown command %s\n", line);
+    out.printf("$ERR unknown command %s\n", line);
   }
 }
 }  // namespace
 
-void config_link_poll() {
+void config_link_handle(char *line, Print &out) {
   static bool built = false;
   if (!built) { buildItems(); built = true; }
+  handle(line, out);
+}
+
+void config_link_poll() {
   static char line[96];
   static uint8_t n = 0;
   while (Serial.available()) {
@@ -299,6 +303,6 @@ void config_link_poll() {
     }
     line[n] = 0;
     n = 0;
-    if (line[0]) handle(line);
+    if (line[0]) config_link_handle(line, Serial);
   }
 }

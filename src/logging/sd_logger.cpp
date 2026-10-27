@@ -60,7 +60,10 @@ struct Out {
 
 Out s_data, s_can;
 bool s_mounted = false, s_open = false;
-char s_driver[32] = "UNKNOWN";
+char s_driver[32] = "UNKNOWN";       // set by the driver menu (UI task)
+char s_sessDriver[32] = "UNKNOWN";   // copy used by the open session (logger task)
+portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
+volatile uint32_t s_sessionGen = 0;   // +1 each time a driver is chosen
 volatile bool s_configured = false;   // driver chosen at boot
 volatile bool s_record = true;        // false: Test session, "don't record"
 uint32_t s_sessionStartMs = 0;
@@ -116,6 +119,10 @@ bool openSession(uint32_t now) {
   p.putUInt("session", session);
   p.end();
 
+  portENTER_CRITICAL(&s_mux);
+  memcpy(s_sessDriver, s_driver, sizeof(s_sessDriver));
+  portEXIT_CRITICAL(&s_mux);
+
   char stamp[24] = "";
   struct tm t;
   if (rtc_wall_time(now, t))
@@ -124,7 +131,7 @@ bool openSession(uint32_t now) {
   // Driver name for the filename: letters/digits, spaces become underscores.
   char who[32];
   size_t w = 0;
-  for (const char *p = s_driver; *p && w < sizeof(who) - 1; p++)
+  for (const char *p = s_sessDriver; *p && w < sizeof(who) - 1; p++)
     who[w++] = isalnum((unsigned char)*p) ? *p : '_';
   who[w] = 0;
   char dataPath[96], canPath[96];
@@ -191,7 +198,7 @@ void writeDataRow(const EcuData &d, uint32_t now) {
   }
   char line[320];
   const int n = snprintf(line, sizeof(line), "%.3f,%s,%s,%d,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n",
-                         (now - s_sessionStartMs) / 1000.0, wc, s_driver, linked ? 1 : 0, v[0], v[1], v[2],
+                         (now - s_sessionStartMs) / 1000.0, wc, s_sessDriver, linked ? 1 : 0, v[0], v[1], v[2],
                          v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], fu, ff, fd);
   if (n > 0) s_data.put(line, (size_t)n < sizeof(line) ? n : sizeof(line) - 1);
 }
@@ -204,13 +211,13 @@ void writeCanRow(const RawFrame &f) {
   frameValues(f, vals, sizeof(vals));
   char line[256];
   const int n = snprintf(line, sizeof(line), "%.3f,%s,%s,%lu,0x%03lX,%s,%u,%s,%s\n",
-                         (int32_t)(f.ms - s_sessionStartMs) / 1000.0, wc, s_driver, (unsigned long)f.id,
+                         (int32_t)(f.ms - s_sessionStartMs) / 1000.0, wc, s_sessDriver, (unsigned long)f.id,
                          (unsigned long)f.id, idName(f.id), f.dlc, hex, vals);
   if (n > 0) s_can.put(line, (size_t)n < sizeof(line) ? n : sizeof(line) - 1);
 }
 
 void loggerTask(void *) {
-  uint32_t lastMountTry = 0, lastRow = 0, lastFlush = 0;
+  uint32_t lastMountTry = 0, lastRow = 0, lastFlush = 0, seenGen = 0;
   RawFrame f;
   for (;;) {
     const uint32_t now = millis();
@@ -234,6 +241,16 @@ void loggerTask(void *) {
     EcuData d;
     ecu_snapshot(d);
     const uint32_t t = millis();
+
+    // ---- driver changed from the menu mid-session: close the files, start new ones ----
+    if (s_sessionGen != seenGen) {
+      seenGen = s_sessionGen;
+      if (s_open) {
+        closeSession();
+        Serial.println("[SD] Driver changed: session closed");
+      }
+      s_state = SdState::READY;
+    }
 
     // ---- a session starts when ECU data first arrives (after the driver is chosen) ----
     if (!s_open) {
@@ -289,9 +306,12 @@ void sd_logger_begin() {
 SdState sd_logger_state() { return s_state; }
 
 void sd_logger_set_session(const char *driver, bool record) {
+  portENTER_CRITICAL(&s_mux);
   strncpy(s_driver, driver, sizeof(s_driver) - 1);
   s_driver[sizeof(s_driver) - 1] = 0;
+  portEXIT_CRITICAL(&s_mux);
   s_record = record;
+  s_sessionGen = s_sessionGen + 1;   // a new session for this driver
   s_configured = true;   // set last: the logger task checks this flag first
 }
 

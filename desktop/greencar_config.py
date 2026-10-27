@@ -1,6 +1,7 @@
 """GreenCar Dash settings app.
 
-Plug the dash into the laptop over USB-C, pick its port and press Connect.
+Plug the dash into the laptop over USB-C (or join its Wi-Fi network), pick the port and
+press Connect.
 The dash describes its own settings, so this window is built from what it sends.
 Build the .exe with build_exe.bat.
 """
@@ -9,19 +10,22 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import sys
 from datetime import datetime
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QIcon, QPalette, QPixmap
+from PySide6.QtCore import QProcess, QProcessEnvironment, QSettings, Qt, QTimer
+from PySide6.QtGui import QColor, QFont, QIcon, QPalette, QPixmap, QTextCursor
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
+    QFormLayout,
     QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget,
     QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QProgressDialog, QPushButton,
     QScrollArea, QSpinBox, QTableWidget, QTabWidget, QVBoxLayout, QWidget,
 )
 
-from dash_link import DashError, DashLink, Hello, Item, find_ports
+from dash_link import (WIFI_PASSWORD, WIFI_PORT, WIFI_SSID, DashError, DashLink, Hello, Item,
+                       check_firmware, find_ports)
 
 APP_NAME = "GreenCar Dash Settings"
 PROFILE_FORMAT = 1
@@ -29,6 +33,7 @@ NAME_RE = re.compile(r"^[A-Za-z0-9 .'\-]*$")   # same rule as the firmware (no c
 CHANGED_STYLE = "background:#4a3d12;"
 ACCENT = "#37c2e2"
 UNITS_KEY = "disp.units"     # 0 = metric, 1 = US; values and labels from the dash follow it
+PIO_ENV = "dash_v3"          # the firmware "Build and send" builds (folder and PlatformIO env)
 
 # ---- Sizing: everything scales with the laptop screen, not fixed pixels -------------
 # Body text height as a fraction of the screen's usable height. 2% -> about 21 px on a
@@ -350,6 +355,111 @@ class FormTab(QWidget):
         outer.addStretch(1)
 
 
+# --------------------------------------------------------------------------- build and send
+def is_project(folder: str | None) -> bool:
+    return bool(folder) and os.path.isfile(os.path.join(folder, PIO_ENV, "platformio.ini"))
+
+
+def find_project(start_dirs: list[str]) -> str | None:
+    """The dash project folder at or above one of start_dirs (the exe lives in desktop/dist)."""
+    for d in start_dirs:
+        d = os.path.abspath(d)
+        while True:
+            if is_project(d):
+                return d
+            parent = os.path.dirname(d)
+            if parent == d:
+                break
+            d = parent
+    return None
+
+
+def find_pio() -> str | None:
+    p = os.path.join(os.path.expanduser("~"), ".platformio", "penv", "Scripts", "pio.exe")
+    if os.path.isfile(p):
+        return p
+    return shutil.which("pio") or shutil.which("platformio")
+
+
+def build_command(project: str) -> tuple[str, list[str], str]:
+    """(program, arguments, working folder) that builds firmware.bin."""
+    pio = find_pio()
+    if not pio:
+        raise DashError("PlatformIO was not found on this laptop.\n\n"
+                        "Install the PlatformIO extension in VS Code, then try again.")
+    return pio, ["run", "-e", PIO_ENV], os.path.join(project, PIO_ENV)
+
+
+def built_firmware(project: str) -> str:
+    return os.path.join(project, PIO_ENV, ".pio", "build", PIO_ENV, "firmware.bin")
+
+
+class BuildDialog(QDialog):
+    """Runs the PlatformIO build and shows its output. Accepted only if the build worked."""
+
+    def __init__(self, parent, program: str, args: list[str], cwd: str):
+        super().__init__(parent)
+        self.setWindowTitle("Building the dash firmware")
+        self.resize(ui(780), ui(480))
+        lay = QVBoxLayout(self)
+        self.status = QLabel("Building... This takes 1-3 minutes (less when little has changed).")
+        self.status.setWordWrap(True)
+        lay.addWidget(self.status)
+        self.out = QPlainTextEdit()
+        self.out.setReadOnly(True)
+        self.out.setMaximumBlockCount(5000)
+        mono = QFont("Consolas")
+        mono.setPixelSize(ui(11))
+        self.out.setFont(mono)
+        lay.addWidget(self.out, 1)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        self.button = QPushButton("Cancel")
+        self.button.clicked.connect(self.reject)
+        row.addWidget(self.button)
+        lay.addLayout(row)
+
+        self.proc = QProcess(self)
+        self.proc.setWorkingDirectory(cwd)
+        self.proc.setProcessChannelMode(QProcess.MergedChannels)
+        env = QProcessEnvironment.systemEnvironment()
+        env.insert("PYTHONUNBUFFERED", "1")         # show the output as it happens
+        env.insert("PYTHONIOENCODING", "utf-8")
+        self.proc.setProcessEnvironment(env)
+        self.proc.readyReadStandardOutput.connect(self._read)
+        self.proc.finished.connect(self._done)
+        self.proc.errorOccurred.connect(self._error)
+        self.out.appendPlainText(f"> {os.path.basename(program)} {' '.join(args)}   (in {cwd})")
+        self.proc.start(program, args)
+
+    def _read(self):
+        text = bytes(self.proc.readAllStandardOutput()).decode("utf-8", "replace").replace("\r", "")
+        if text:
+            self.out.moveCursor(QTextCursor.End)
+            self.out.insertPlainText(text)
+            self.out.ensureCursorVisible()
+
+    def _done(self, code, status):
+        self._read()
+        if code == 0 and status == QProcess.NormalExit:
+            self.accept()
+            return
+        self.status.setText("<b style='color:#ff6b6b'>The build failed.</b> The error is in the "
+                            "messages below (look for 'error:'). Fix the code, save it and try again.")
+        self.button.setText("Close")
+
+    def _error(self, err):
+        if err == QProcess.FailedToStart:
+            self.status.setText("<b style='color:#ff6b6b'>Could not start PlatformIO.</b>")
+            self.button.setText("Close")
+
+    def reject(self):
+        if self.proc.state() != QProcess.NotRunning:
+            self.proc.kill()
+            self.proc.waitForFinished(3000)
+        super().reject()
+
+
 # --------------------------------------------------------------------------- main window
 class MainWindow(QMainWindow):
     def __init__(self):
@@ -420,7 +530,7 @@ class MainWindow(QMainWindow):
         return bar
 
     def _build_bottom(self):
-        bar = QHBoxLayout()
+        bar = QVBoxLayout()
         self.read_btn = QPushButton("Read from dash")
         self.read_btn.clicked.connect(self._read)
         self.defaults_btn = QPushButton("Restore defaults")
@@ -431,23 +541,44 @@ class MainWindow(QMainWindow):
         self.export_btn.clicked.connect(self._export)
         self.clock_btn = QPushButton("Set dash clock to laptop time")
         self.clock_btn.clicked.connect(self._sync_clock)
-        for b in (self.read_btn, self.defaults_btn, self.import_btn, self.export_btn, self.clock_btn):
-            bar.addWidget(b)
-        bar.addStretch(1)
+        self.firmware_btn = QPushButton("Update firmware...")
+        self.firmware_btn.clicked.connect(self._update_firmware)
+        self.build_btn = QPushButton("Build and send")
+        self.build_btn.clicked.connect(self._build_and_send)
+        # Two rows so the window fits laptop screens at 150% scaling (one row was ~1750 px wide):
+        # settings on top, dash tools below.
+        settings_row = QHBoxLayout()
+        for b in (self.read_btn, self.defaults_btn, self.import_btn, self.export_btn):
+            settings_row.addWidget(b)
+        settings_row.addStretch(1)
         self.dirty_label = QLabel("")
-        bar.addWidget(self.dirty_label)
+        settings_row.addWidget(self.dirty_label)
         self.save_btn = QPushButton("Save to dash")
         self.save_btn.setStyleSheet(f"QPushButton{{background:{ACCENT};color:#05070a;font-weight:bold;"
                                     f"padding:{ui(6)}px {ui(18)}px;border-radius:{ui(4)}px;}}"
                                     "QPushButton:disabled{background:#2a3340;color:#6b7686;}")
         self.save_btn.clicked.connect(self._save)
-        bar.addWidget(self.save_btn)
+        settings_row.addWidget(self.save_btn)
+        tools_row = QHBoxLayout()
+        tools_label = QLabel("Dash tools:")
+        tools_label.setStyleSheet("color:#8f9bb0;")
+        tools_row.addWidget(tools_label)
+        for b in (self.clock_btn, self.firmware_btn, self.build_btn):
+            tools_row.addWidget(b)
+        tools_row.addStretch(1)
+        bar.addLayout(settings_row)
+        bar.addLayout(tools_row)
         return bar
 
     def _show_placeholder(self):
         self.tabs.clear()
         msg = QLabel("Plug the dash into this laptop with a USB-C cable, choose its port above and press "
-                     "<b>Connect</b>.<br><br>No dash? <b>Open profile...</b> lets you edit a saved settings file.")
+                     "<b>Connect</b>.<br><br>"
+                     "<b>No cable?</b> On the dash (engine off), tap the button 3 times quickly, then hold it: "
+                     "the driver menu opens. Pick <b>WI-FI</b>, then <b>TURN ON</b>. On this laptop join the "
+                     f"Wi-Fi network <b>{WIFI_SSID}</b> (password <b>{WIFI_PASSWORD}</b>), choose "
+                     "<b>Wi-Fi</b> above and press <b>Connect</b>.<br><br>"
+                     "No dash? <b>Open profile...</b> lets you edit a saved settings file.")
         msg.setAlignment(Qt.AlignCenter)
         msg.setWordWrap(True)
         self.tabs.addTab(msg, "Start")
@@ -528,29 +659,30 @@ class MainWindow(QMainWindow):
     def _refresh_ports(self):
         current = self.port_box.currentData()
         self.port_box.clear()
-        for dev, desc, is_dash in find_ports():
+        ports = find_ports()
+        for dev, desc, is_dash in ports:
             label = f"{dev}  -  {desc}" + ("   (ESP32: likely the dash)" if is_dash else "")
             self.port_box.addItem(label, dev)
-        if self.port_box.count() == 0:
-            self.port_box.addItem("No serial ports found - plug in the dash", None)
+        wifi_label = f"Wi-Fi  -  {WIFI_SSID} network (no cable)"
+        if any(is_dash for _, _, is_dash in ports):
+            self.port_box.addItem(wifi_label, WIFI_PORT)
+        else:
+            self.port_box.insertItem(0, wifi_label, WIFI_PORT)    # no dash on USB: Wi-Fi first
+            self.port_box.setCurrentIndex(0)
         idx = self.port_box.findData(current)
         if idx >= 0:
             self.port_box.setCurrentIndex(idx)
 
     def _toggle_connect(self):
         if self.link.connected:
-            self.link.close()
-            self.hello = None
-            self.conn_label.setText("Not connected")
-            self.connect_btn.setText("Connect")
-            self.device = {}
-            self._changed()
+            self._set_disconnected("Not connected")
             return
         port = self.port_box.currentData()
         if not port:
             QMessageBox.information(self, APP_NAME, "Plug in the dash and press Refresh.")
             return
-        self.conn_label.setText(f"Connecting to {port}... (the dash may be booting)")
+        self.conn_label.setText("Connecting over Wi-Fi..." if port == WIFI_PORT
+                                else f"Connecting to {port}... (the dash may be booting)")
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
             self.hello = self.link.open(port, pump=QApplication.processEvents)
@@ -558,7 +690,7 @@ class MainWindow(QMainWindow):
             QApplication.restoreOverrideCursor()
             self.conn_label.setText("Not connected")
             msg = str(e)
-            if "PermissionError" in msg or "Access is denied" in msg:
+            if port != WIFI_PORT and ("PermissionError" in msg or "Access is denied" in msg):
                 msg = (f"{port} is busy. Close the VS Code serial monitor (or any other program using the "
                        "port) and try again.")
             QMessageBox.warning(self, APP_NAME, msg)
@@ -572,7 +704,8 @@ class MainWindow(QMainWindow):
         if not h:
             return "Not connected"
         self.conn_label.setToolTip(f"Firmware {h.version}, built {h.build}")
-        text = f"<b style='color:#34db9b'>Connected</b> - firmware {h.version}"
+        how = "over Wi-Fi" if self.link.over_wifi else "over USB"
+        text = f"<b style='color:#34db9b'>Connected {how}</b> - firmware {h.version}"
         if h.sim:
             text += " <b style='color:#f29f38'>SIMULATOR build</b>"
         if status:
@@ -596,13 +729,17 @@ class MainWindow(QMainWindow):
         self.conn_label.setText(self._conn_text(st))
         self._update_buttons()
 
-    def _lost(self, e: Exception):
+    def _set_disconnected(self, text: str):
         self.link.close()
         self.hello = None
         self.connect_btn.setText("Connect")
-        self.conn_label.setText("Disconnected")
+        self.conn_label.setText(text)
         self.device = {}
         self._changed()
+        self._update_buttons()
+
+    def _lost(self, e: Exception):
+        self._set_disconnected("Disconnected")
         QMessageBox.warning(self, APP_NAME, f"Lost the connection to the dash.\n\n{e}")
 
     def _update_buttons(self):
@@ -612,6 +749,13 @@ class MainWindow(QMainWindow):
             b.setEnabled(c and not self.busy)
         self.export_btn.setEnabled(have)
         self.save_btn.setEnabled(c and have and not self.engine_running and not self.busy)
+        wifi = c and self.link.over_wifi
+        self.firmware_btn.setEnabled(wifi and not self.engine_running and not self.busy)
+        self.firmware_btn.setToolTip("Send a firmware update (firmware.bin) to the dash over Wi-Fi."
+                                     if wifi else "Connect over Wi-Fi to update the firmware without a cable.")
+        self.build_btn.setEnabled(wifi and not self.engine_running and not self.busy)
+        self.build_btn.setToolTip("Build the code you changed in VS Code and send it to the dash over Wi-Fi."
+                                  if wifi else "Connect over Wi-Fi to build and send new code without a cable.")
 
     # ---- actions ----
     def _run(self, fn):
@@ -695,7 +839,110 @@ class MainWindow(QMainWindow):
         self._changed()
         QMessageBox.information(self, APP_NAME,
                                 "Saved. Limits, shift lights, fuel, units and controls apply right away.\n"
-                                "Driver names show in the boot menu next time the dash powers on.")
+                                "Driver names show the next time the driver menu opens.")
+
+    def _update_firmware(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Choose the firmware update", "",
+                                              "Firmware update (*.bin)")
+        if not path:
+            return
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+            check_firmware(data)
+        except (OSError, DashError) as e:
+            QMessageBox.warning(self, APP_NAME, str(e))
+            return
+        if QMessageBox.question(
+                self, APP_NAME,
+                f"Send {os.path.basename(path)} ({len(data) / 1e6:.1f} MB) to the dash?\n\n"
+                "It takes about a minute. Keep the dash powered and the laptop close to it. "
+                "The dash restarts with the new firmware; its settings are kept.") != QMessageBox.Yes:
+            return
+        self._send_firmware(path)
+
+    def _project_dir(self) -> str | None:
+        """The dash project folder: remembered, found next to the app, or chosen once."""
+        settings = QSettings("GreenCar", "DashSettings")
+        saved = settings.value("project_dir", "", str)
+        if is_project(saved):
+            return saved
+        found = find_project([os.path.dirname(sys.executable), os.path.dirname(os.path.abspath(__file__))])
+        if not found:
+            QMessageBox.information(self, APP_NAME,
+                                    "Choose the dash project folder: the one you open in VS Code, "
+                                    f"with the {PIO_ENV} folder inside it.")
+            found = QFileDialog.getExistingDirectory(self, "Choose the GreenCar dash project folder")
+            if not found:
+                return None
+            if not is_project(found):
+                QMessageBox.warning(self, APP_NAME, f"That folder has no {PIO_ENV} folder inside it.")
+                return None
+        settings.setValue("project_dir", found)
+        return found
+
+    def _build_and_send(self):
+        project = self._project_dir()
+        if not project:
+            return
+        try:
+            program, args, cwd = build_command(project)
+        except DashError as e:
+            QMessageBox.warning(self, APP_NAME, str(e))
+            return
+        if QMessageBox.question(
+                self, APP_NAME,
+                f"Build the dash code in\n{project}\nand send it to the dash over Wi-Fi?\n\n"
+                "Save your files in VS Code first. Building takes 1-3 minutes, sending about one more. "
+                "Keep the dash powered; it restarts with the new code and keeps its settings.") != QMessageBox.Yes:
+            return
+        self.busy = True
+        self._update_buttons()
+        built = BuildDialog(self, program, args, cwd).exec() == QDialog.Accepted
+        self.busy = False
+        self._update_buttons()
+        if not built:
+            return
+        path = built_firmware(project)
+        if not os.path.isfile(path):
+            QMessageBox.warning(self, APP_NAME, f"The build finished but {path} is missing.")
+            return
+        if not self.link.connected:
+            QMessageBox.warning(self, APP_NAME, "The build worked, but the dash is no longer connected.\n\n"
+                                                "Connect over Wi-Fi again and use Update firmware... with\n"
+                                                + path)
+            return
+        self._send_firmware(path)
+
+    def _send_firmware(self, path: str):
+        progress = QProgressDialog("Sending firmware to the dash...", None, 0, 100, self)
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.setValue(0)
+
+        def step(done, total):
+            progress.setValue(int(done * 100 / total))
+            QApplication.processEvents()
+
+        self.busy = True
+        self._update_buttons()
+        try:
+            self.link.update_firmware(path, step)
+        except DashError as e:
+            progress.close()
+            self.busy = False
+            if not self.link.connected:
+                self._set_disconnected("Disconnected")
+            self._update_buttons()
+            QMessageBox.warning(self, APP_NAME, str(e))
+            return
+        progress.close()
+        self.busy = False
+        self._set_disconnected("Not connected (the dash is restarting)")
+        QMessageBox.information(
+            self, APP_NAME,
+            "Firmware sent. The dash is restarting with it (about 10 seconds).\n\n"
+            "Its Wi-Fi is off after the restart. To connect again, turn it on from the driver menu.")
 
     def _sync_clock(self):
         now = datetime.now()
@@ -802,7 +1049,7 @@ def main():
     setup_scaling(app)
     dark_palette(app)
     w = MainWindow()
-    w.show()
+    w.showMaximized()      # always open filling the screen
     sys.exit(app.exec())
 
 

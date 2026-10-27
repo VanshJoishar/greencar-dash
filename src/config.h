@@ -76,6 +76,17 @@
 // ---- Driver select at boot (names: src/ui/driver_select.cpp) ----
 #define DRIVER_LONG_PRESS_MS     1000    // hold DI0 this long to confirm a name
 #define DRIVER_SELECT_TIMEOUT_MS 20000   // no input this long -> highlighted name is used
+// Driver menu during a session (engine off): tap, tap, tap, then hold (driver-menu hold time).
+// Each tap must follow the last within this many ms. Pages still flip with the taps; the
+// dash returns to the page it was on before the first tap.
+#define DRIVER_COMBO_GAP_MS      900
+
+// ---- Wi-Fi settings link (turned on from the driver menu, src/settings/wifi_link.h) ----
+// The dash makes its own network; the laptop app joins it and connects to 192.168.4.1.
+#define WIFI_SSID          "GreenCar-Dash"
+#define WIFI_PASSWORD      "GreenCar-Dash"   // WPA2: 8 to 63 characters
+#define WIFI_TCP_PORT      3333
+#define WIFI_IDLE_OFF_MS   600000            // turns itself off after 10 min without the laptop
 
 // ---- Display units (the laptop app can switch this) ----
 // 1 = US (F, psi, gal), 0 = metric (C, kPa, L). Alarms and SD logs always stay metric.

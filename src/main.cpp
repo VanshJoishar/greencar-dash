@@ -14,6 +14,7 @@
 #include "logging/sd_logger.h"
 #include "settings/settings.h"
 #include "settings/config_link.h"
+#include "settings/wifi_link.h"
 #if ENABLE_WIFI_TELEMETRY
 #include "telemetry/wifi_telemetry.h"
 #endif
@@ -51,6 +52,7 @@ ecu_init();
 
 void loop() {
   config_link_poll();   // laptop app commands over USB (settings, clock); see settings/config_link.h
+  wifi_link_poll();     // the same over Wi-Fi when turned on from the driver menu, plus firmware updates
 #if USE_SIM_DATA
   sim_update();
 #endif

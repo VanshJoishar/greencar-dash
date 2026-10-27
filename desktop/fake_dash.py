@@ -5,6 +5,7 @@ Run the app against it with:  python greencar_config.py  (then see test_app.py)
 """
 from __future__ import annotations
 
+import hashlib
 from collections import deque
 
 N, P = -1e9, 1e9
@@ -76,11 +77,25 @@ class FakeDashSerial:
         self.edit = None
         self.saves = 0
         self.sent: list[str] = []
+        self.ota_left = 0            # firmware bytes still expected after $OTA
+        self.ota_md5 = ""
+        self.ota_data = b""
+        self.ota_done = 0
 
     def _reply(self, s):
         self.out.append((s + "\n").encode())
 
     def write(self, data: bytes):
+        if self.ota_left:                       # firmware update: raw bytes, not lines
+            self.ota_data += data
+            self.ota_left -= len(data)
+            if self.ota_left <= 0:
+                if hashlib.md5(self.ota_data).hexdigest() == self.ota_md5:
+                    self.ota_done += 1
+                    self._reply("$OK OTA DONE")
+                else:
+                    self._reply("$ERR OTA MD5 Check Failed")
+            return len(data)
         for line in data.decode().splitlines():
             self.sent.append(line)
             self._handle(line.strip())
@@ -142,6 +157,13 @@ class FakeDashSerial:
                 self._reply("[CFG] Settings saved from laptop")
         elif cmd == "$TIME":
             self._reply("$OK TIME")
+        elif cmd == "$OTA":
+            size, _, md5 = arg.partition(" ")
+            if self.engine_running:
+                self._reply("$ERR OTA engine is running - stop it first")
+            else:
+                self.ota_left, self.ota_md5, self.ota_data = int(size), md5, b""
+                self._reply("$OK OTA READY")
 
     @staticmethod
     def _check(row, val):

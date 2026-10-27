@@ -127,6 +127,99 @@ w._import()
 assert len(messages) == before + 1 and "saved in US units" in messages[-1][1], messages[-1]
 print("profile units check OK")
 
+# ---- Wi-Fi: the port list offers it, and firmware updates work only over it ----
+assert not w.firmware_btn.isEnabled(), "firmware button must need Wi-Fi"
+w._refresh_ports()
+assert w.port_box.findData(dash_link.WIFI_PORT) >= 0, "no Wi-Fi entry in the port list"
+w._toggle_connect()                     # disconnect from the USB fake
+assert not w.link.connected
+dash_link.TcpPort = lambda *a, **k: PortStub()
+fake.is_open = True
+w.port_box.setCurrentIndex(w.port_box.findData(dash_link.WIFI_PORT))
+w._toggle_connect()
+assert w.link.connected and w.link.over_wifi
+assert "over Wi-Fi" in w.conn_label.text(), w.conn_label.text()
+assert w.firmware_btn.isEnabled()
+w.grab().save(os.path.join(out_dir, "app_wifi_connected.png"))
+
+# A firmware image the checks accept: ESP image magic, ESP32-S3 chip id, the dash's name.
+fw = bytearray(0x3000)
+fw[0] = 0xE9
+fw[12] = 9
+fw[0x100:0x10C] = b"GreenCarDash"
+fw_path = os.path.join(out_dir, "fake_firmware.bin")
+open(fw_path, "wb").write(bytes(fw))
+# The full new-board image (partition table at 0x8000) must be refused.
+full = bytearray(0x20000)
+full[0] = 0xE9
+full[0x8000:0x8002] = b"\xaa\x50"
+full_path = os.path.join(out_dir, "fake_full.bin")
+open(full_path, "wb").write(bytes(full))
+
+app_mod.QFileDialog.getOpenFileName = staticmethod(lambda *a, **k: (full_path, ""))
+before = len(messages)
+w._update_firmware()
+assert len(messages) == before + 1 and "full image" in messages[-1][1], messages[-1]
+assert fake.ota_done == 0
+
+app_mod.QFileDialog.getOpenFileName = staticmethod(lambda *a, **k: (fw_path, ""))
+w._update_firmware()
+assert fake.ota_done == 1 and fake.ota_data == bytes(fw), "firmware not received intact"
+assert not w.link.connected, "link should close while the dash restarts"
+assert "restarting" in messages[-1][1], messages[-1]
+print("wifi + firmware update OK")
+
+# ---- Build and send: a fake project whose "build" writes firmware.bin ----
+from PySide6.QtCore import QTimer  # noqa: E402
+
+proj = os.path.abspath(os.path.join(out_dir, "fake_project"))
+os.makedirs(os.path.join(proj, "dash_v3"), exist_ok=True)
+open(os.path.join(proj, "dash_v3", "platformio.ini"), "w").write("[env:dash_v3]\n")
+assert app_mod.find_project([os.path.join(proj, "dash_v3", "src")]) == proj
+
+
+class SettingsStub:                     # keep the test out of the real app settings
+    store = {}
+    def __init__(self, *a): pass
+    def value(self, k, default="", _t=str): return self.store.get(k, default)
+    def setValue(self, k, v): self.store[k] = v
+
+
+app_mod.QSettings = SettingsStub
+SettingsStub.store["project_dir"] = proj
+fw2 = bytes(fw[:0x200]) + b"build-and-send" + bytes(0x2000)
+fw2_src = os.path.join(out_dir, "fake_firmware2.bin")
+open(fw2_src, "wb").write(fw2)
+build_ok = ("import os,shutil,sys; print('Compiling .pio/build/dash_v3/src/main.cpp.o');"
+            "d=os.path.join('.pio','build','dash_v3'); os.makedirs(d,exist_ok=True);"
+            f"shutil.copy({fw2_src!r}, os.path.join(d,'firmware.bin')); print('[SUCCESS]')")
+build_fail = "import sys; print('src/main.cpp:1:1: error: oops'); sys.exit(1)"
+
+fake.is_open = True
+w._toggle_connect()
+assert w.link.connected and w.build_btn.isEnabled()
+
+# A failed build sends nothing (the dialog stays open until closed).
+app_mod.build_command = lambda p: (sys.executable, ["-c", build_fail], os.path.join(p, "dash_v3"))
+def close_dialogs():
+    for dlg in qapp.topLevelWidgets():
+        if isinstance(dlg, app_mod.BuildDialog) and dlg.isVisible() and dlg.button.text() == "Close":
+            assert "failed" in dlg.status.text() and "error: oops" in dlg.out.toPlainText()
+            dlg.grab().save(os.path.join(out_dir, "app_build_failed.png"))
+            dlg.reject()
+            return
+    QTimer.singleShot(200, close_dialogs)
+QTimer.singleShot(200, close_dialogs)
+w._build_and_send()
+assert fake.ota_done == 1 and w.link.connected and w.build_btn.isEnabled()
+
+# A good build is sent to the dash.
+app_mod.build_command = lambda p: (sys.executable, ["-c", build_ok], os.path.join(p, "dash_v3"))
+w._build_and_send()
+assert fake.ota_done == 2 and fake.ota_data == fw2, "built firmware not received intact"
+assert not w.link.connected and "restarting" in messages[-1][1], messages[-1]
+print("build and send OK")
+
 print("dash log lines:", w.log.blockCount())
 print("messages:", [m[1][:60] for m in messages])
 print("ALL OK")
