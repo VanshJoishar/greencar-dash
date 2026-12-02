@@ -1,6 +1,7 @@
-# PlatformIO build output (both projects)
+# PlatformIO build output (all projects)
 .pio/
 dash_v3/.pio/
+legacy/.pio/
 
 # VS Code files PlatformIO regenerates
 .vscode/.browse.c_cpp.db*

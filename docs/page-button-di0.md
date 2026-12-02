@@ -19,9 +19,9 @@ The CH422G shares direction configuration across IO0–IO7; IO1/2/3 also control
 
 ## Upload
 1. Extract into a NEW folder; do not merge into existing `.pio` or old project.
-2. In VS Code terminal, `pio run -e dash_sim -t upload` and test at rest, with no ECU.
+2. In VS Code terminal, `pio run -e dash_v3_sim -t upload` and test at rest, with no ECU.
 3. Tap button once to cycle RACE -> ENGINE -> DIAG -> RACE. Touchscreen still works.
-4. If stable, use `pio run -e dash -t upload` with the existing CAN wiring and validate CAN data.
+4. If stable, use `pio run -e dash_v3 -t upload` with the existing CAN wiring and validate CAN data.
 5. No `.pio` build artifacts or cached packages are bundled.
 
 ## Validation status

@@ -237,12 +237,14 @@ defaults**. To keep a copy of your settings, use **Save profile...**.
    - **Without a cable**: connect the app over Wi-Fi and press **Build and send**. The app
      builds the code (1-3 minutes), shows the build output, and if it worked installs it on
      the dash. If the build fails, nothing is sent; look for `error:` in the output.
-   - **With USB**: in VS Code choose the `dash_v3` environment and press **Upload** (→), or
-     in PowerShell:
+   - **With USB**: open the **top folder** of the code in VS Code (File > Open Folder). In the
+     PlatformIO sidebar, under **dash_v3**, press **General > Upload**. Or in PowerShell, in the
+     top folder:
      ```powershell
-     cd dash_v3
      & "$env:USERPROFILE\.platformio\penv\Scripts\pio.exe" run -e dash_v3 -t upload
      ```
+     Switching a dash over from another car's firmware (e.g. the Rose3 PE3 code)? Press
+     **Platform > Erase Flash** under dash_v3 first, so it starts on clean GreenCar settings.
 4. The dash restarts with the new code and keeps its settings.
 
 Where things are: pages `src/ui/pages/`, limits `src/ui/limits.h`, defaults and pins
@@ -316,14 +318,21 @@ jump, hold to stop. The best score is kept. The menu closes if the engine starts
 
 ### Build projects
 
-Two PlatformIO projects compile the **same `src/` code**:
+Open the **top folder** in VS Code; its PlatformIO environments are:
 
-| Project | Folder | Environments | Notes |
-|---|---|---|---|
-| **v3 (use this)** | `dash_v3/` | `dash_v3`, `dash_v3_sim` | Arduino core 3 / ESP-IDF 5. LCD bounce buffers stop the picture shifting sideways. |
-| v2 (fallback) | repo root | `dash`, `dash_sim` | Arduino core 2. No bounce buffers. |
+| Environment | Use |
+|---|---|
+| **`dash_v3`** (default) | The real dash: reads the MicroSquirt over CAN. Arduino core 3 / ESP-IDF 5, with LCD bounce buffers that stop the picture shifting sideways. |
+| `dash_v3_sim` | Bench test: fake engine data, CAN off. |
 
-They are in separate folders because the two platforms overwrite each other's packages. On
+Two other folders build the **same `src/` code**:
+
+| Folder | Environments | Why it exists |
+|---|---|---|
+| `dash_v3/` | `dash_v3`, `dash_v3_sim` | The same build as the top folder. The laptop app's **Build and send** builds here. |
+| `legacy/` | `dash`, `dash_sim` | The old Arduino core 2 build (no bounce buffers). Fallback only. |
+
+The core-2 build lives in its own folder because the two platforms overwrite each other's packages. On
 Windows build v3 from **PowerShell** (the platform's tools refuse Git Bash/MSYS). The first v3
 build downloads about 1.5 GB into `~/.platformio-core3`. Serial monitor: `pio device monitor -b 115200`.
 
@@ -381,7 +390,9 @@ src/            firmware (shared by both PlatformIO projects)
   settings/     stored settings, USB/Wi-Fi settings protocol, units
   telemetry/    optional Wi-Fi telemetry page (off by default)
   ui/           pages, widgets, alarms, menus, generated image/font data
-dash_v3/        PlatformIO project for the core-3 build
+platformio.ini  the dash build (dash_v3, dash_v3_sim): open the top folder in VS Code
+dash_v3/        the same build, used by the laptop app's Build and send
+legacy/         old core-2 build (dash, dash_sim), fallback only
 desktop/        Windows settings app (Python + PySide6)
 tools/          image/font converters
 assets/         source images
